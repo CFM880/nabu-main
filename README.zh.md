@@ -152,7 +152,7 @@ uki     = "nabu-production.efi"
 [install]                          # 产品级 UKI 安装
 esp        = "/dev/disk/by-partlabel/esp"
 esp_mount  = "/boot/efi"
-uki_target = "EFI/ubuntu/@kv@-nabu-full-build1.efi"
+uki_target = "EFI/debian/@kv@-nabu-full-build1.efi"
 boot_label = "nabu-@kv@-nabu-full"
 ```
 

@@ -13,7 +13,7 @@
 #   NABU_ARTIFACTS   collected artifact directory (contains $NABU_UKI)
 #   NABU_UKI         product UKI file name
 #   NABU_RELEASE     product kernel release
-#   NABU_UKI_TARGET  ESP-relative install path, e.g. EFI/ubuntu/foo.efi
+#   NABU_UKI_TARGET  ESP-relative install path, e.g. EFI/debian/foo.efi
 #   NABU_ESP         ESP block device
 #   NABU_ESP_MOUNT   ESP mount point
 #   NABU_BOOT_LABEL  UEFI boot entry label
