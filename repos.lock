@@ -15,7 +15,7 @@ schema = 1
 # module on that line's branch, so the tree, the modules and the build
 # directory (out-<kernelversion>) always belong to the same kernel.
 path = "linux-6.18.y"
-base = "18432203ad73e7a43af5a25973d8c8f0746a8121"
+base = "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60"
 
 # Known kernel lines.  `module_branch` is the branch every module is checked
 # out to for that line; the 6.14 line stays on each module's main branch.
@@ -26,8 +26,8 @@ module_branch = "main"
 
 [kernel.lines."6.18"]
 path = "linux-6.18.y"
-# v6.18.67, 2026-12-06.
-base = "18432203ad73e7a43af5a25973d8c8f0746a8121"
+# v6.18.68, 2026-12-14.
+base = "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60"
 module_branch = "6.18.y"
 
 [modules]
