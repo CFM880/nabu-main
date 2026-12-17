@@ -733,6 +733,22 @@ overlay_nabu_userspace() {
 	# suspend.target is activated before the sleep sequence runs, which is why
 	# the sensor quiesce units live there too.
 
+	# Suspend black box: save the PMIC SDAM phase ring to a persistent log at
+	# boot and after resume, and flush journald every second so a DPU resume
+	# oops survives the reset even without pstore.
+	install -d -m0755 "$ROOTFS/usr/local/libexec" \
+		"$ROOTFS/usr/lib/systemd/system-sleep" "$etc/systemd/journald.conf.d"
+	install -m0755 "$m/nabu-platform/bin/nabu-suspend-ring" \
+		"$ROOTFS/usr/local/libexec/nabu-suspend-ring"
+	install -m0755 "$m/nabu-platform/system/nabu-sleep-log" \
+		"$ROOTFS/usr/lib/systemd/system-sleep/nabu-sleep-log"
+	install -m0644 "$m/nabu-platform/config/50-nabu-journald.conf" \
+		"$etc/systemd/journald.conf.d/50-nabu-journald.conf"
+	install -m0644 "$m/nabu-platform/system/nabu-suspend-ring.service" \
+		"$etc/systemd/system/nabu-suspend-ring.service"
+	ln -sf ../nabu-suspend-ring.service \
+		"$etc/systemd/system/multi-user.target.wants/"
+
 	install -m0644 "$m/nabu-iris/system/qcom-iris.conf" "$etc/modprobe.d/qcom-iris.conf"
 	install -m0644 "$m/nabu-audio/config/nabu-audio.conf" "$etc/modules-load.d/nabu-audio.conf"
 
@@ -1044,6 +1060,102 @@ EOF
 	stage_module_install_entries "$ROOTFS"
 }
 
+# --------------------------------------------------------------------------
+# kdump
+# --------------------------------------------------------------------------
+
+# pstore cannot capture a panic on this platform: ramoops loses DDR on the
+# reset, efi_pstore has no persistent UEFI variable store and pstore/blk is
+# called after local_irq_disable().  kdump does not need any of that: the
+# running kernel keeps its memory, and the crash kernel boots from the
+# crashkernel= reservation and writes /proc/vmcore to /var/crash.
+#
+# The nabu kernel is not a Debian kernel package (deb-repack.sh removes /boot
+# and the maintainer scripts only run depmod), so kdump-tools cannot find a
+# kernel or build its minimal initramfs by itself.  Stage both here:
+#   /var/lib/kdump/vmlinuz-<release>       raw arm64 Image from the build
+#   /lib/modules/<release>/config-<release> .config mkinitramfs wants
+#   /var/lib/kdump/initrd.img-<release>    MODULES=dep crash initramfs
+# Keeping the Image on the root filesystem also avoids filling the small ESP
+# when /boot is the FAT partition (as on the production install).
+setup_kdump() {
+	[ -f "$ART/Image" ] || {
+		log "kdump: $ART/Image is missing; skipping crash-kernel staging"
+		return 0
+	}
+	[ -f "$KERNEL_OUT/.config" ] ||
+		die "kdump: $KERNEL_OUT/.config is missing"
+
+	if ! chroot "$ROOTFS" test -x /usr/sbin/kdump-config; then
+		log "kdump: installing kexec-tools/kdump-tools into the rootfs"
+		chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive \
+			apt-get update >/dev/null ||
+			die "kdump: apt-get update failed"
+		chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive \
+			apt-get install -y --no-install-recommends \
+			kexec-tools kdump-tools makedumpfile initramfs-tools-core \
+			>/dev/null || die "kdump: installing kdump tools failed"
+	fi
+	chroot "$ROOTFS" test -x /usr/sbin/mkinitramfs ||
+		die "kdump: mkinitramfs is not installed in the rootfs"
+	chroot "$ROOTFS" test -d "/lib/modules/$KERNEL_RELEASE" ||
+		die "kdump: /lib/modules/$KERNEL_RELEASE is missing"
+
+	log "kdump: stage $KERNEL_RELEASE crash kernel and initramfs"
+	install -d -m0755 "$ROOTFS/var/lib/kdump" \
+		"$ROOTFS/lib/modules/$KERNEL_RELEASE"
+	install -d -m0700 "$ROOTFS/var/crash"
+	install -m0644 "$ART/Image" \
+		"$ROOTFS/var/lib/kdump/vmlinuz-$KERNEL_RELEASE"
+	install -m0644 "$KERNEL_OUT/.config" \
+		"$ROOTFS/lib/modules/$KERNEL_RELEASE/config-$KERNEL_RELEASE"
+
+	# Reproduce kdump-tools' /etc/kernel/postinst.d/kdump-tools without its
+	# "cannot run inside a chroot" early return.  MODULES=most is deliberate:
+	# MODULES=dep cannot resolve this system's root=PARTLABEL=linux (it only
+	# reads /proc/mounts and /proc/cmdline, and /dev/root is not a block
+	# device here), so it aborts with "failed to determine device for /".
+	# The kernel's UFS/ext4 are built-in anyway; most just makes the initrd
+	# a bit larger and works both in the image build and on the tablet.
+	rm -rf "$ROOTFS/var/lib/kdump/initramfs-tools"
+	cp -a "$ROOTFS/etc/initramfs-tools" "$ROOTFS/var/lib/kdump/initramfs-tools"
+	mkdir -p "$ROOTFS/var/lib/kdump/initramfs-tools/conf.d"
+	echo "MODULES=most" >"$ROOTFS/var/lib/kdump/initramfs-tools/conf.d/zzz-kdump"
+	echo "KDUMP=y" >>"$ROOTFS/var/lib/kdump/initramfs-tools/initramfs.conf"
+	rm -f "$ROOTFS/var/lib/kdump/initrd.img-$KERNEL_RELEASE"
+	chroot "$ROOTFS" depmod -a "$KERNEL_RELEASE" ||
+		die "kdump: depmod failed for $KERNEL_RELEASE"
+	chroot "$ROOTFS" mkinitramfs -k -d /var/lib/kdump/initramfs-tools \
+		-o "/var/lib/kdump/initrd.img-$KERNEL_RELEASE" "$KERNEL_RELEASE" ||
+		die "kdump: mkinitramfs failed for $KERNEL_RELEASE"
+
+	ln -sfn "/var/lib/kdump/vmlinuz-$KERNEL_RELEASE" \
+		"$ROOTFS/var/lib/kdump/vmlinuz"
+	ln -sfn "/var/lib/kdump/initrd.img-$KERNEL_RELEASE" \
+		"$ROOTFS/var/lib/kdump/initrd.img"
+	# kdump-config's check_sysctl_change() removes the initrd when
+	# /etc/kdump/sysctl.conf differs from this snapshot.  Seed it with the
+	# just-built initrd's sysctl file, otherwise the first kdump-tools.service
+	# run at boot deletes the initramfs we just built.
+	if [ -f "$ROOTFS/etc/kdump/sysctl.conf" ]; then
+		cp "$ROOTFS/etc/kdump/sysctl.conf" \
+			"$ROOTFS/var/lib/kdump/latest_sysctls-$KERNEL_RELEASE"
+	fi
+
+	cat >"$ROOTFS/etc/default/kdump-tools" <<EOF
+# nabu: kdump replaces pstore on this platform (see README.zh.md).
+# kdump-config load reads /proc/cmdline, so the UKI must carry crashkernel=.
+USE_KDUMP=1
+KDUMP_KERNEL=/var/lib/kdump/vmlinuz
+KDUMP_INITRD=/var/lib/kdump/initrd.img
+KDUMP_COREDIR=/var/crash
+KDUMP_DUMP_DMESG=1
+KDUMP_NUM_DUMPS=3
+KDUMP_COMPRESSION=gzip
+EOF
+	chroot "$ROOTFS" systemctl enable kdump-tools.service >/dev/null 2>&1 || true
+}
+
 # Fail loudly if the rootfs ownership is not root — e.g. an external chown
 # turned it into uid 1000.  That silently breaks setuid tools (sudo, passwd,
 # su, ...) in the booted image.
@@ -1233,6 +1345,7 @@ main() {
 	fi
 	install_input_packages
 	install_missing_inputs
+	setup_kdump
 	overlay_nabu_userspace
 	strip_libreoffice
 	finalize_rootfs

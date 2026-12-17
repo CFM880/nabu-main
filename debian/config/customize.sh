@@ -91,6 +91,10 @@ chroot "$root" systemctl enable NetworkManager.service >/dev/null 2>&1 || true
 chroot "$root" systemctl enable hexagonrpcd.service >/dev/null 2>&1 || true
 chroot "$root" systemctl enable systemd-resolved.service >/dev/null 2>&1 || true
 chroot "$root" systemctl enable ssh.service >/dev/null 2>&1 || true
+# kdump: load the crash kernel at boot (crashkernel=512M is in the UKI
+# command line).  setup_kdump() in build.sh stages the Image and the minimal
+# initramfs into /var/lib/kdump.
+chroot "$root" systemctl enable kdump-tools.service >/dev/null 2>&1 || true
 if [ ! -L "$root/etc/resolv.conf" ]; then
 	rm -f "$root/etc/resolv.conf"
 	ln -s ../run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"

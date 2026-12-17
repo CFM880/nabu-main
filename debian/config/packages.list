@@ -21,6 +21,14 @@ alsa-utils
 bluez
 rfkill
 zram-tools
+# kdump: save a full vmcore when the kernel panics.  This deliberately does
+# not depend on pstore: ramoops loses DDR on a reset, efi_pstore has no
+# persistent UEFI variables and pstore/blk cannot write with IRQs disabled.
+# See "内核崩溃转储（kdump）" in README.zh.md.
+kexec-tools
+kdump-tools
+makedumpfile
+initramfs-tools-core
 locales
 console-setup
 keyboard-configuration

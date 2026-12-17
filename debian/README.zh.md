@@ -488,6 +488,107 @@ sudo ./deploy.sh --no-rootfs        # 或重新生成 EFI.zip 并解压到 ESP
 `sudo systemctl disable --now serial-getty@ttyGS0.service`；彻底关掉 gadget 则从
 `nabu-main/config/nabu-usb-console.config` 移除 `CONFIG_USB_G_SERIAL=y` 重编内核。
 
+## 内核崩溃转储（kdump）
+
+pstore 在这台机器上没有可用后端：ramoops 的 DDR 在复位时被重训，`efi_pstore`
+的 UEFI 变量不是持久存储，`pstore/blk` 在 panic 路径上又因为
+`local_irq_disable()` 写不了块设备。因此镜像改用 **kdump**：崩溃时由内核直接
+跳进 `crashkernel=` 保留区里的第二个内核，不经过 XBL，也不依赖 DDR 保留。
+
+- UKI 命令行已带 `crashkernel=512M`（`config/debian.cmdline`，
+  生产 UKI 见 `nabu-main/config/production.cmdline`）。如果内核日志报
+  `crashkernel reservation failed`，改成显式地址（在空闲 System RAM 里选）：
+  `crashkernel=512M@0x300000000`。
+- 镜像里装了 `kexec-tools`、`kdump-tools`、`makedumpfile`、
+  `initramfs-tools-core`；`build.sh` 的 `setup_kdump()` 会把 `Image` 放到
+  `/var/lib/kdump/vmlinuz-<release>`，把 `.config` 放到
+  `/lib/modules/<release>/config-<release>`，并用 `MODULES=most` 生成
+  `/var/lib/kdump/initrd.img-<release>`。`kdump-tools.service` 开机时
+  `kexec -p` 装载它。Image 不占 ESP（平板上 `/boot` 是 334 MB 的 vfat）。
+  这里不用 `MODULES=dep`：本机 `/proc/mounts` 是 `/dev/root`、cmdline 是
+  `root=PARTLABEL=linux`，dep 解析不了根设备会直接报
+  `failed to determine device for /`。
+- 平板上的检查：
+
+```sh
+cat /proc/cmdline | grep -o 'crashkernel=[^ ]*'
+cat /sys/kernel/kexec_crash_loaded          # 应为 1
+kdump-config show                            # 看 kernel/initrd/当前状态
+# 没自动装载时：
+sudo kdump-config test                       # 只打印 kexec 命令，不执行
+sudo kdump-config load
+```
+
+- 手工触发一次（会立刻崩溃重启，确认当前工作已保存）：
+
+```sh
+sudo sh -c 'echo c > /proc/sysrq-trigger'
+# 重启后：
+ls -lh /var/crash/
+```
+
+  产物是 `vmcore`（`makedumpfile` 压缩）和 `dmesg.txt`；用
+  `crash`/`drgn` 或 `makedumpfile -x` 分析。`KDUMP_NUM_DUMPS=3` 只保留最近
+  三份，`KDUMP_COMPRESSION=gzip`。
+- **kdump 只覆盖内核 panic/oops**。引导器、XBL、内核解压前的 hang 仍然只能靠
+  USB CDC-ACM 串口（上一节）或引导器的显示输出；两者互补。
+- 复用旧 `work/rootfs` 时，`setup_kdump()` 会自动补装这几个包并重建 crash
+  initramfs；想彻底重来用 `./build.sh --rebuild-rootfs`。
+
+## 休眠/恢复日志（SDAM black box）
+
+内核在 suspend 的各个阶段把一字节标记写进 PMIC SDAM（`0xb17e` 是最后一个，
+`0xb160` 起是最近 16 个标记的环形区）。SDAM 由 SPMI 驱动导出成 nvmem，
+所以**不用 pstore 也能在重启后读到最后阶段**：
+
+```sh
+dd if=/sys/bus/nvmem/devices/spmi_sdam1/nvmem \
+   bs=1 skip=96 count=32 status=none | xxd
+```
+
+镜像会安装：
+
+- `/usr/local/libexec/nabu-suspend-ring`：读 ring 并追加到
+  `/var/log/nabu-suspend-ring.log`
+- `nabu-suspend-ring.service`：每次启动记录一次
+- `/usr/lib/systemd/system-sleep/nabu-sleep-log`：suspend 前和 resume 后
+  `journalctl --sync`，resume 后再记录一次 ring
+- `/etc/systemd/journald.conf.d/50-nabu-journald.conf`：
+  `SyncIntervalSec=1s`，让 resume 时的 DPU oops 有机会在复位前落盘
+
+标记含义：
+
+```text
+e0  platform prepare_late (CPU 即将下去)
+e1  PSCI enter (交给 SoC 睡眠)
+e2  syscore resume (SoC 已醒来)
+08  PM_SUSPEND_PREPARE
+05  pwrkey IRQ
+06  pwrkey suspend armed
+07  pwrkey device suspend
+09  pwrkey resume
+0x4x PON_INT_EN 状态
+```
+
+详细标记（`05`/`06`/`07`/`09` 等）默认关闭，因为它们在 SPMI 即将停掉的阶段
+写 PMIC 寄存器，总线卡住会直接挂死。要在 `debug` 产品里打开：
+
+```text
+nabu.suspend_marks
+```
+
+`config/debug.cmdline` 已包含这个参数；生产 cmdline 故意不加。
+
+复现 resume 问题后：
+
+```sh
+cat /var/log/nabu-suspend-ring.log
+journalctl -b -1 | tail -200
+```
+
+如果 ring 最后是 `e2`，说明平台级 resume 已经走完，崩溃在之后的显示/DPU
+恢复路径；这时看 journal 里最后的 `dpu_reg_read` / `synchronous external abort`。
+
 ## 已知事项 / 注意
 
 - **`linux` 分区会被清空**（刷写/部署时），其中若仍有数据请先备份。
@@ -497,8 +598,10 @@ sudo ./deploy.sh --no-rootfs        # 或重新生成 EFI.zip 并解压到 ESP
   （账号 `NABU_USER`/`NABU_PASSWORD`，默认 `nabu`/`nabu`）。
 - 镜像默认安装并启用 `openssh-server`（`ssh.service`），可 `ssh nabu@<ip>` 直接登录
   （初始密码 `nabu`；复用旧 rootfs 时 `build.sh` 也会补装并 enable）。
-- 无 initramfs：内核直接以 `root=PARTLABEL=linux` 挂载；紧凑 `linux.img` 由
-  fstab 的 `x-systemd.growfs` 在首次启动时扩展到分区实际大小。
+- 正常启动无 initramfs：内核直接以 `root=PARTLABEL=linux` 挂载；紧凑 `linux.img` 由
+  fstab 的 `x-systemd.growfs` 在首次启动时扩展到分区实际大小。kdump 另有一份
+  `MODULES=dep` 的 crash initramfs（`/var/lib/kdump/initrd.img-<release>`），
+  只给 panic 后的第二个内核用。
 - 双引导需要 rodriguezst 的引导补丁（`installer_bootmanager_NOSB.zip`）；没有它时
   开机仍进入原系统，Debian 可通过 `flash.sh` 建的 NVRAM 启动项进入。
 - GPU/显示/触控依赖内核内建驱动 + 输入包里的固件；桌面为 GNOME（Mesa freedreno）。
